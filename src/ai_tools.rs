@@ -501,7 +501,7 @@ impl PdfApp {
 					.arg("--jinja")
 					.arg("--mmproj").arg(&mmproj)
 					.arg("--image").arg(&img_path_str)
-					.arg("-ngl").arg("0")
+					//.arg("-ngl").arg("0")
 					.arg("--temp").arg("0.1")
 					.arg("-p").arg(prompt)
 					.arg("-n").arg("2048")

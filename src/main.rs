@@ -35,6 +35,7 @@ use crate::handwriting::{
     StrokePoint,
     ColorShape,
     Annotation,
+		PageOp,
 };
 use crate::crop::copy_image_to_clipboard;
 use crate::ipc::{IpcMessage, IpcStartup, IpcHandle, setup_ipc, pdf_ipc_hash, parse_args};
@@ -81,6 +82,10 @@ pub struct AppConfig {
 	#[serde(default = "default_true")]
 	pub auto_crop_dpi: bool,
 
+	// 为 true 时，必须按住 Ctrl 再拖动才会框选截图（防止阅读时误触）
+	#[serde(default = "default_false")]
+	pub screenshot_requires_modifier: bool,
+
 	#[serde(default)]
 	pub synctex_dir: String,
 
@@ -92,6 +97,9 @@ pub struct AppConfig {
 
 	#[serde(default)]
 	pub vim_function: Option<String>,
+
+	#[serde(default = "default_false")]
+	pub auto_save_notes: bool,
 
 }
 
@@ -160,10 +168,12 @@ impl Default for AppConfig {
 			current_ocr_model_name: "GLM-OCR".to_string(),
 			default_ocr_model_name: "GLM-OCR".to_string(),
 			auto_crop_dpi: true,
+			screenshot_requires_modifier: false,
 			synctex_dir: String::new(),
 			nvim_socket: default_nvim_socket(),
 			nvim_path: "nvim".to_string(),
 			vim_function: None,
+			auto_save_notes: false,
 		}
 	}
 }
@@ -357,6 +367,12 @@ struct PdfApp {
 		mark_msg: Option<(String, f64)>, 
 		nav_history: Vec<ViewMark>,
 		nav_pos: usize,
+		pending_clear_pen: bool,
+		pending_clear_smear: bool,
+		page_undo: Vec<PageOp>,
+		notes_dirty: bool,          
+		notes_dirty_since: f64,
+		notes_toast: Option<String>,
 }
 
 fn load_config() -> AppConfig {
@@ -617,6 +633,12 @@ impl PdfApp {
 			mark_msg: None,
 			nav_history: Vec::new(),
 			nav_pos: 0,
+			pending_clear_pen: false,
+			pending_clear_smear: false,
+			page_undo: Vec::new(),
+			notes_dirty: false,        
+			notes_dirty_since: 0.0,
+			notes_toast: None, 
 		};
 		if let Some(h) = &app.ipc_handle { h.attach_ctx(&cc.egui_ctx); }
 		// 如果启动参数里有路径，直接调用加载函数
@@ -1242,23 +1264,18 @@ impl PdfApp {
 						ui.separator();
 						ui.label("Crop Quality:");
 						egui::ComboBox::from_id_salt("quality_scale")
-							.selected_text(format!("{}dpi", self.target_dpi)) // 显示当前选中的值
-							.width(40.0) // 固定宽度，让界面更整齐
+							.selected_text(format!("{}dpi", self.target_dpi))
+							.width(40.0)
 							.show_ui(ui, |ui| {
 								let mut auto_checked = self.enable_auto_crop_dpi;
 								if ui.checkbox(&mut auto_checked, "🔄 Auto DPI").changed() {
 									self.enable_auto_crop_dpi = auto_checked;
-									self.config.auto_crop_dpi = auto_checked; // 同步到 config
-									self.save_all_config();
 								}
-								ui.selectable_value(&mut self.target_dpi, 150.0, "150");
-								ui.selectable_value(&mut self.target_dpi, 200.0, "200");
-								ui.selectable_value(&mut self.target_dpi, 300.0, "300");
-								ui.selectable_value(&mut self.target_dpi, 400.0, "400");
-								ui.selectable_value(&mut self.target_dpi, 600.0, "600");
-								ui.selectable_value(&mut self.target_dpi, 800.0, "800");
-								ui.selectable_value(&mut self.target_dpi, 1200.0, "1200");
-								ui.selectable_value(&mut self.target_dpi, 1600.0, "1600");
+								for dpi in [150.0_f32, 200.0, 300.0, 400.0, 600.0, 800.0, 1200.0, 1600.0] {
+									if ui.selectable_value(&mut self.target_dpi, dpi, format!("{}", dpi as u32)).clicked() {
+										self.enable_auto_crop_dpi = false;
+									}
+								}
 							});
 						}
 
@@ -1324,9 +1341,11 @@ impl PdfApp {
 											self.annotations.remove(&self.current_page);
 										}
 									}
+									self.mark_notes_dirty();
 								}
 								if ui.button("Clear").clicked() {
 									self.annotations.remove(&self.current_page);
+									self.mark_notes_dirty();
 								}
 								if ui.button("Save").clicked() {
 									let dialog = rfd::FileDialog::new()
@@ -1339,13 +1358,44 @@ impl PdfApp {
 										}
 									}
 								}
+								ui.menu_button("Pages", |ui| {
+									if ui.button("Add blank page after").clicked() {
+										self.insert_blank_page(true);
+										ui.close();
+									}
+									if ui.button("Add blank page before").clicked() {
+										self.insert_blank_page(false);
+										ui.close();
+									}
+									ui.separator();
+									ui.add_enabled_ui(total > 1, |ui| {
+										if ui.button("Delete current page").clicked() {
+											self.delete_current_page();
+											ui.close();
+										}
+									});
+									ui.separator();
+									ui.add_enabled_ui(!self.page_undo.is_empty(), |ui| {
+										if ui.button("↩ Undo page change").clicked() {
+											self.undo_page_op();
+											ui.close();
+										}
+									});
+									ui.separator();
+									if ui.button("Export pages").clicked() {
+										self.show_export_window = true;
+										ui.close_kind(egui::UiKind::Menu);
+									}
+								});
 							});
 						}
 
-						ui.separator();
-						if ui.button("Export").clicked() {
-							self.show_export_window = true;
-							ui.close_kind(egui::UiKind::Menu);
+						if !self.is_edit_mode {
+							ui.separator();
+							if ui.button("Export").clicked() {
+								self.show_export_window = true;
+								ui.close_kind(egui::UiKind::Menu);
+							}
 						}
 
 						ui.separator();
@@ -1378,20 +1428,6 @@ impl PdfApp {
 								.find(|m| m.name == self.config.current_ocr_model_name)
 								.map(|m| m.name.as_str())
 								.unwrap_or("Select Model");
-							//ui.menu_button(format!("OCR Model: {}", current_display_name), |ui| {
-							//	for model in &self.config.ocr_models {
-							//		let is_selected = model.name == self.config.current_ocr_model_name;
-							//		if ui.selectable_label(is_selected, &model.name).clicked() {
-							//			self.config.current_ocr_model_name = model.name.clone();
-							//			self.ocr_model_name = model.model_id.clone();
-							//			self.ocr_api_token = model.api_token.clone();
-							//			self.ocr_api_url = model.api_url.clone();
-							//			self.ocr_provider = model.provider.clone();
-							//			//self.save_all_config();// 保存配置
-							//			ui.close_kind(egui::UiKind::Menu); 
-							//		}
-							//	}
-							//});
 							ui.menu_button(format!("OCR Model: {}", current_display_name), |ui| {
 								let model_names: Vec<String> = self.config.ocr_models.iter().map(|m| m.name.clone()).collect();
 								for name in model_names {
@@ -1449,8 +1485,8 @@ impl PdfApp {
 					}
 					//多开按钮
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						if ui.button("Open in New Instance")
-							.on_hover_text("Allow opening multiple instances without IPC restriction").clicked() {
+						if ui.button("Open a duplicate PDF")
+							.on_hover_text("Allow opening a duplicate PDF without IPC restriction").clicked() {
 							if let Some(path) = rfd::FileDialog::new().add_filter("PDF files", &["pdf", "PDF"]).pick_file() {
 								self.load_pdf_path_without_ipc(path);
 							}
@@ -1767,6 +1803,30 @@ impl PdfApp {
 						});
 						ui.add_space(15.0);
 
+						ui.horizontal(|ui| {
+							ui.label("Screenshot Selection:");
+							ui.checkbox(
+								&mut self.config.screenshot_requires_modifier,
+								"Hold Space to drag a capture rectangle",
+							);
+						});
+						ui.weak("Prevents accidental screenshots while reading. Without Space, dragging scrolls the page.");
+						ui.add_space(15.0);
+
+						ui.horizontal(|ui| {
+							ui.label("Notes:");
+							//ui.checkbox(&mut self.config.auto_save_notes, "Auto-save handwriting notes");
+							if ui.checkbox(&mut self.config.auto_save_notes, "Auto-save handwriting notes").changed()
+							{
+								if self.config.auto_save_notes {
+									self.mark_notes_dirty();   // 重新开启：把当前内存里的笔迹补存一次
+								} else {
+									self.notes_dirty = false;  // 关闭：丢弃尚未落盘的标记
+								}
+							}
+						});
+						ui.add_space(15.0);
+
 
 
 						// 1. SyncTeX 目录配置
@@ -1817,7 +1877,7 @@ impl PdfApp {
 								.hint_text("xxx.sh \"{file}\" {line}")
 							);
 						});
-						ui.weak("Example: gvim --remote-silent \"{file}\":{line}\n\
+						ui.weak("Example: gvim, or gvim.exe, or gvim --remote-silent \"{file}\":{line}\n\
 										Use {file} for the source file and {line} for the line number.");
 						ui.add_space(15.0);
 
@@ -2393,6 +2453,7 @@ impl PdfApp {
 
 				// --- 逻辑分支 A: 只有在打开【全新】文件时执行的逻辑 ---
 				if !is_same_file {
+					self.flush_notes();
 					// 记录旧文件的位置到历史记录
 					self.record_current_position();
 					// 当加载新 PDF 时，清空之前的擦除记录
@@ -2436,6 +2497,7 @@ impl PdfApp {
 				// 更新文档和路径
 				self.pdf_doc = Some(doc);
 				self.pdf_path = Some(path.clone()); 
+				self.page_undo.clear();
 
 				// 初始化旋转和纹理
 				let page_count = self.pdf_doc.as_ref().unwrap().pages().len() as usize;
@@ -2443,6 +2505,9 @@ impl PdfApp {
 					self.current_page = page_count.saturating_sub(1);
 				}
 				self.rotations = vec![0.0; page_count];
+				if !is_same_file {
+					self.load_notes(&path, page_count);
+				}
 				self.build_toc();
 				self.texture = None;
 
@@ -2462,51 +2527,67 @@ impl PdfApp {
 }
 //PDF文件拖拽
 impl PdfApp {
-    fn handle_main_window_drag_drop(&mut self, ctx: &egui::Context) {
-        // 合并窗口打开时，不处理主窗口拖拽
-        if self.show_merge_window {
-            return;
-        }
+	fn handle_main_window_drag_drop(&mut self, ctx: &egui::Context) {
+		// 合并窗口打开时，不处理主窗口拖拽
+		if self.show_merge_window {
+			return;
+		}
 
-        // 处理拖入的 PDF 文件
-        ctx.input(|i| {
-            if !i.raw.dropped_files.is_empty() {
-                for file in &i.raw.dropped_files {
-                    if let Some(path) = &file.path {
-                        let is_pdf = path.extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.eq_ignore_ascii_case("pdf"))
-                            .unwrap_or(false);
+		// 处理拖入的 PDF 文件
+		//ctx.input(|i| {
+		//    if !i.raw.dropped_files.is_empty() {
+		//        for file in &i.raw.dropped_files {
+		//            if let Some(path) = &file.path {
+		//                let is_pdf = path.extension()
+		//                    .and_then(|s| s.to_str())
+		//                    .map(|s| s.eq_ignore_ascii_case("pdf"))
+		//                    .unwrap_or(false);
 
-                        if is_pdf {
-                            self.load_pdf_path(path.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+		//                if is_pdf {
+		//                    self.load_pdf_path(path.clone());
+		//                    break;
+		//                }
+		//            }
+		//        }
+		//    }
+		//});
+		let mut dropped: Option<std::path::PathBuf> = None;
+		ctx.input(|i| {
+			for file in &i.raw.dropped_files {
+				if let Some(path) = &file.path {
+					let is_pdf = path.extension()
+						.and_then(|s| s.to_str())
+						.map(|s| s.eq_ignore_ascii_case("pdf"))
+						.unwrap_or(false);
+					if is_pdf {
+						dropped = Some(path.clone());
+						break;
+					}
+				}
+			}
+		});
+		if let Some(p) = dropped { self.load_pdf_path(p); }
 
-        // 拖拽悬停提示
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            egui::Area::new(egui::Id::new("drop_target"))
-                .anchor(
-                    egui::Align2::CENTER_CENTER,
-                    egui::vec2(0.0, 0.0)
-                )
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new("Drop PDF here to open")
-                            .size(32.0)
-                            .color(egui::Color32::LIGHT_BLUE)
-                            .background_color(
-                                egui::Color32::from_black_alpha(150)
-                            )
-                    );
-                });
-        }
-    }
+		// 拖拽悬停提示
+		if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+			egui::Area::new(egui::Id::new("drop_target"))
+				.anchor(
+					egui::Align2::CENTER_CENTER,
+					egui::vec2(0.0, 0.0)
+				)
+				.order(egui::Order::Foreground)
+				.show(ctx, |ui| {
+					ui.label(
+						egui::RichText::new("Drop PDF here to open")
+						.size(32.0)
+						.color(egui::Color32::LIGHT_BLUE)
+						.background_color(
+							egui::Color32::from_black_alpha(150)
+						)
+					);
+				});
+		}
+	}
 }
 //检测pdf更新
 impl PdfApp {
@@ -2535,6 +2616,7 @@ impl PdfApp {
 //Reset
 impl PdfApp {
 	fn unload_pdf(&mut self) {
+		self.flush_notes(); 
 		self.record_current_position();
 		self.pdf_doc = None;
 		self.pdf_path = None;
@@ -2741,7 +2823,6 @@ impl PdfApp {
         match setup_ipc(hash, ipc_message, crate::ipc::new_wakeup()) {
             IpcStartup::Exit => {
                 // 如果是冷启动时加载冲突，直接退出进程避免多余窗口
-                #[cfg(not(target_os = "windows"))]
                 if self.pdf_path.is_none() {
                     std::process::exit(0);
                 }
@@ -2975,8 +3056,13 @@ impl eframe::App for PdfApp {
 
 		self.render_mark_msg(ctx);
 		self.track_nav();
+
+		if self.is_edit_mode {
+			self.autosave_notes_tick(ctx);
+		}
 	}
 	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+		self.flush_notes(); 
 		self.record_current_position();
 
 		#[cfg(not(target_os = "windows"))]

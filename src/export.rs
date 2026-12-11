@@ -1,8 +1,8 @@
 use eframe::egui;
 use crate::PdfApp;
-use std::collections::{HashSet};
+//use std::collections::{HashSet};
 use image::GenericImageView;
-use pdfium_render::prelude:: PdfRenderConfig;
+use pdfium_render::prelude::{PdfRenderConfig, PdfPageContentRegenerationStrategy};
 
 use crate::handwriting::{
     Annotation,
@@ -109,52 +109,98 @@ impl PdfApp {
 		}
 	}
 }
+//impl PdfApp {
+//	fn export_current_page_with_format(&mut self, extension: &str) {
+//		let Some(doc) = &self.pdf_doc else { return; };
+//		let Ok(page) = doc.pages().get(self.current_page as u16) else { return; };
+//
+//		let page_width_pt = page.width().value;
+//		let target_width = (page_width_pt / 72.0 * self.target_dpi) as i32;
+//
+//		let config = PdfRenderConfig::new().set_target_width(target_width);
+//		let render_res = page.render_with_config(&config);
+//
+//		if let Ok(render) = render_res {
+//			let img_data_rgba = render.as_image().to_rgba8();
+//			let mut img_data = image::DynamicImage::ImageRgba8(img_data_rgba);
+//
+//			if self.is_edit_mode {
+//				// 关键：按统一顺序渲染到图片上
+//				if let Some(annos) = self.annotations.get(&self.current_page) {
+//					let (img_w, img_h) = img_data.dimensions();
+//
+//					for anno in annos {
+//						match anno {
+//							Annotation::Pen(stroke) => {
+//								self.draw_pen_on_image(&mut img_data, stroke, img_w, img_h);
+//							}
+//							//Annotation::Eraser(stroke) => {
+//							Annotation::Smear(stroke) => {
+//								//self.draw_eraser_on_image(&mut img_data, stroke, img_w, img_h);
+//								self.draw_smear_on_image(&mut img_data, stroke, img_w, img_h, 1.0);
+//							}
+//						}
+//					}
+//				}
+//			}
+//
+//			// 保存文件部分
+//			let base_name = self.pdf_name.as_deref().unwrap_or("Document");
+//			let default_name = format!("{}_Page_{}.{}", base_name, self.current_page + 1, extension);
+//
+//			if let Some(path) = rfd::FileDialog::new()
+//				.set_file_name(&default_name)
+//					.add_filter(extension, &[extension])
+//					.save_file() 
+//			{
+//				self.save_image_to_path(img_data, &path, extension);
+//			}
+//		}
+//	}
+//}
 impl PdfApp {
-	fn export_current_page_with_format(&mut self, extension: &str) {
-		let Some(doc) = &self.pdf_doc else { return; };
-		let Ok(page) = doc.pages().get(self.current_page as u16) else { return; };
+	/// 把第 page_idx 页渲染成位图，并叠加该页的所有笔迹
+	fn render_page_with_annotations(&self, page_idx: u16) -> Option<image::DynamicImage> {
+		let doc = self.pdf_doc.as_ref()?;
+		let page = doc.pages().get(page_idx).ok()?;
 
-		let page_width_pt = page.width().value;
-		let target_width = (page_width_pt / 72.0 * self.target_dpi) as i32;
+		let target_width = (page.width().value / 72.0 * self.target_dpi) as i32;
+		let render = page
+			.render_with_config(&PdfRenderConfig::new().set_target_width(target_width))
+			.ok()?;
+		let mut img = image::DynamicImage::ImageRgba8(render.as_image().to_rgba8());
 
-		let config = PdfRenderConfig::new().set_target_width(target_width);
-		let render_res = page.render_with_config(&config);
-
-		if let Ok(render) = render_res {
-			let img_data_rgba = render.as_image().to_rgba8();
-			let mut img_data = image::DynamicImage::ImageRgba8(img_data_rgba);
-
-			if self.is_edit_mode {
-				// 关键：按统一顺序渲染到图片上
-				if let Some(annos) = self.annotations.get(&self.current_page) {
-					let (img_w, img_h) = img_data.dimensions();
-
-					for anno in annos {
-						match anno {
-							Annotation::Pen(stroke) => {
-								self.draw_pen_on_image(&mut img_data, stroke, img_w, img_h);
-							}
-							//Annotation::Eraser(stroke) => {
-							Annotation::Smear(stroke) => {
-								//self.draw_eraser_on_image(&mut img_data, stroke, img_w, img_h);
-								self.draw_smear_on_image(&mut img_data, stroke, img_w, img_h, 1.0);
-							}
-						}
+		if let Some(annos) = self.annotations.get(&(page_idx as usize)) {
+			let (w, h) = img.dimensions();
+			for anno in annos {
+				match anno {
+					Annotation::Pen(stroke) => {
+						self.draw_pen_on_image(&mut img, stroke, w, h);
+					}
+					Annotation::Smear(stroke) => {
+						self.draw_smear_on_image(&mut img, stroke, w, h, 1.0);
 					}
 				}
 			}
+		}
+		Some(img)
+	}
+}
+impl PdfApp {
+	fn export_current_page_with_format(&mut self, extension: &str) {
+		let Some(img_data) = self.render_page_with_annotations(self.current_page as u16) else {
+			return;
+		};
 
-			// 保存文件部分
-			let base_name = self.pdf_name.as_deref().unwrap_or("Document");
-			let default_name = format!("{}_Page_{}.{}", base_name, self.current_page + 1, extension);
+		let base_name = self.pdf_name.as_deref().unwrap_or("Document");
+		let default_name = format!("{}_Page_{}.{}", base_name, self.current_page + 1, extension);
 
-			if let Some(path) = rfd::FileDialog::new()
-				.set_file_name(&default_name)
-					.add_filter(extension, &[extension])
-					.save_file() 
-			{
-				self.save_image_to_path(img_data, &path, extension);
-			}
+		if let Some(path) = rfd::FileDialog::new()
+			.set_file_name(&default_name)
+			.add_filter(extension, &[extension])
+			.save_file()
+		{
+			self.save_image_to_path(img_data, &path, extension);
 		}
 	}
 }
@@ -187,26 +233,26 @@ impl PdfApp {
 				return;
 			}
 
-			if self.is_edit_mode {
+			//if self.is_edit_mode {
 				if let Ok(mut page) = new_doc.pages().get(0) {
 					if let Some(metrics) = self.get_page_metrics_tuple(&page) {
 						if let Some(annos) = self.annotations.get(&self.current_page) {
+							page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
 							for anno in annos {
 								match anno {
 									Annotation::Pen(stroke) => {
 										let _ = self.apply_single_pen_stroke(&new_doc, &mut page, stroke, metrics);
 									}
-									//Annotation::Eraser(stroke) => {
 									Annotation::Smear(stroke) => {
-										//let _ = self.apply_single_eraser(&new_doc, &mut page, stroke, metrics);
 										let _ = self.apply_single_smear(&new_doc, &mut page, stroke, metrics);
 									}
 								}
 							}
+							let _ = page.regenerate_content();
 						}
 					}
 				}
-			}
+			//}
 
 			// 5. 保存到指定路径
 			if let Err(e) = new_doc.save_to_file(&path) {
@@ -267,6 +313,36 @@ impl PdfApp {
 		pages
 	}
 }
+//impl PdfApp {
+//	fn export_pages_bulk(&mut self, extension: &str) {
+//		let Some(doc) = &self.pdf_doc else { return; };
+//		let total_pages = doc.pages().len();
+//		let target_pages = self.parse_page_range(&self.export_range_text, total_pages);
+//
+//		if target_pages.is_empty() { return; }
+//
+//		// 选择保存目录
+//		if let Some(folder_path) = rfd::FileDialog::new().pick_folder() {
+//			let base_name = self.pdf_name.as_deref().unwrap_or("Document");
+//
+//			for &page_idx in &target_pages {
+//				if let Ok(page) = doc.pages().get(page_idx) {
+//					// 渲染逻辑 (复用之前的渲染代码)
+//					let page_width_pt = page.width().value;
+//					let target_width = (page_width_pt / 72.0 * self.target_dpi) as i32;
+//					if let Ok(render) = page.render_with_config(&PdfRenderConfig::new().set_target_width(target_width)) {
+//						let img_data = render.as_image();
+//						let file_name = format!("{}_Page_{}.{}", base_name, page_idx + 1, extension);
+//						let path = folder_path.join(file_name);
+//
+//						// 这里调用你之前的保存逻辑（JPG填白，PNG直接存）
+//						self.save_image_to_path(img_data, &path, extension);
+//					}
+//				}
+//			}
+//		}
+//	}
+//}
 impl PdfApp {
 	fn export_pages_bulk(&mut self, extension: &str) {
 		let Some(doc) = &self.pdf_doc else { return; };
@@ -275,44 +351,111 @@ impl PdfApp {
 
 		if target_pages.is_empty() { return; }
 
-		// 选择保存目录
 		if let Some(folder_path) = rfd::FileDialog::new().pick_folder() {
 			let base_name = self.pdf_name.as_deref().unwrap_or("Document");
 
 			for &page_idx in &target_pages {
-				if let Ok(page) = doc.pages().get(page_idx) {
-					// 渲染逻辑 (复用之前的渲染代码)
-					let page_width_pt = page.width().value;
-					let target_width = (page_width_pt / 72.0 * self.target_dpi) as i32;
-					if let Ok(render) = page.render_with_config(&PdfRenderConfig::new().set_target_width(target_width)) {
-						let img_data = render.as_image();
-						let file_name = format!("{}_Page_{}.{}", base_name, page_idx + 1, extension);
-						let path = folder_path.join(file_name);
-
-						// 这里调用你之前的保存逻辑（JPG填白，PNG直接存）
-						self.save_image_to_path(img_data, &path, extension);
-					}
+				if let Some(img_data) = self.render_page_with_annotations(page_idx) {
+					let file_name = format!("{}_Page_{}.{}", base_name, page_idx + 1, extension);
+					let path = folder_path.join(file_name);
+					self.save_image_to_path(img_data, &path, extension);
 				}
 			}
 		}
 	}
 }
+//impl PdfApp {
+//	fn extract_pages_as_single_pdf(&mut self) {
+//		let Some(doc) = &self.pdf_doc else { return; };
+//		let Some(original_path) = &self.pdf_path else { return; };
+//
+//		let total_pages = doc.pages().len();
+//		let target_pages = self.parse_page_range(&self.export_range_text, total_pages);
+//
+//		if target_pages.is_empty() {
+//			return;
+//		}
+//
+//		//let default_name = format!(
+//		//    "{}_Selected_Pages.pdf",
+//		//    self.pdf_name.as_deref().unwrap_or("Document")
+//		//);
+//		let range_desc = self.generate_range_string(&target_pages);
+//		let default_name = format!(
+//			"{}_{}.pdf",
+//			self.pdf_name.as_deref().unwrap_or("Document"),
+//			range_desc
+//		);
+//
+//		if let Some(path) = rfd::FileDialog::new()
+//			.set_file_name(&default_name)
+//				.add_filter("PDF", &["pdf"])
+//				.save_file()
+//		{
+//			// 重新加载 PDF
+//			let new_doc = match self.pdfium.load_pdf_from_file(original_path, None) {
+//				Ok(doc) => doc,
+//				Err(e) => {
+//					eprintln!("Failed to reload PDF: {}", e);
+//					return;
+//				}
+//			};
+//
+//			let total = new_doc.pages().len();
+//
+//			let pages_to_keep: HashSet<_> = target_pages.iter().copied().collect();
+//
+//			// 倒序删除
+//			for i in (0..total).rev() {
+//				if !pages_to_keep.contains(&i) {
+//					if let Ok(page) = new_doc.pages().get(i) {
+//						//page.delete();
+//						if let Err(e) = page.delete() {
+//							eprintln!("Failed to delete page {}: {}", i + 1, e);
+//						}
+//					}
+//				}
+//			}
+//
+//			if self.is_edit_mode {
+//				for (new_idx, &orig_idx) in target_pages.iter().enumerate() {
+//					if let Ok(mut page) = new_doc.pages().get(new_idx as u16) {
+//						if let Some(metrics) = self.get_page_metrics_tuple(&page) {
+//							if let Some(annos) = self.annotations.get(&(orig_idx as usize)) {
+//								for anno in annos {
+//									match anno {
+//										Annotation::Pen(stroke) => {
+//											let _ = self.apply_single_pen_stroke(&new_doc, &mut page, stroke, metrics);
+//										}
+//										//Annotation::Eraser(stroke) => {
+//										Annotation::Smear(stroke) => {
+//											//let _ = self.apply_single_eraser(&new_doc, &mut page, stroke, metrics);
+//											let _ = self.apply_single_smear(&new_doc, &mut page, stroke, metrics);
+//										}
+//									}
+//								}
+//							}
+//						}
+//					}
+//				}
+//			}
+//
+//			if let Err(e) = new_doc.save_to_file(&path) {
+//				eprintln!("Failed to save PDF: {}", e);
+//			}
+//		}
+//	}
+//}
 impl PdfApp {
 	fn extract_pages_as_single_pdf(&mut self) {
 		let Some(doc) = &self.pdf_doc else { return; };
-		let Some(original_path) = &self.pdf_path else { return; };
 
 		let total_pages = doc.pages().len();
 		let target_pages = self.parse_page_range(&self.export_range_text, total_pages);
-
 		if target_pages.is_empty() {
 			return;
 		}
 
-		//let default_name = format!(
-		//    "{}_Selected_Pages.pdf",
-		//    self.pdf_name.as_deref().unwrap_or("Document")
-		//);
 		let range_desc = self.generate_range_string(&target_pages);
 		let default_name = format!(
 			"{}_{}.pdf",
@@ -322,55 +465,45 @@ impl PdfApp {
 
 		if let Some(path) = rfd::FileDialog::new()
 			.set_file_name(&default_name)
-				.add_filter("PDF", &["pdf"])
-				.save_file()
+			.add_filter("PDF", &["pdf"])
+			.save_file()
 		{
-			// 重新加载 PDF
-			let new_doc = match self.pdfium.load_pdf_from_file(original_path, None) {
-				Ok(doc) => doc,
+			let mut new_doc = match self.pdfium.create_new_pdf() {
+				Ok(d) => d,
 				Err(e) => {
-					eprintln!("Failed to reload PDF: {}", e);
+					eprintln!("Failed to create PDF: {}", e);
 					return;
 				}
 			};
 
-			let total = new_doc.pages().len();
-
-			let pages_to_keep: HashSet<_> = target_pages.iter().copied().collect();
-
-			// 倒序删除
-			for i in (0..total).rev() {
-				if !pages_to_keep.contains(&i) {
-					if let Ok(page) = new_doc.pages().get(i) {
-						//page.delete();
-						if let Err(e) = page.delete() {
-							eprintln!("Failed to delete page {}: {}", i + 1, e);
-						}
-					}
+			// 按顺序从"内存中的文档"拷贝页面（包含新增的空白页，且页码与笔迹一致）
+			for (new_idx, &orig_idx) in target_pages.iter().enumerate() {
+				if let Err(e) = new_doc
+					.pages_mut()
+					.copy_page_from_document(doc, orig_idx, new_idx as u16)
+				{
+					eprintln!("Failed to copy page {}: {}", orig_idx + 1, e);
+					return;
 				}
 			}
 
-			if self.is_edit_mode {
-				for (new_idx, &orig_idx) in target_pages.iter().enumerate() {
-					if let Ok(mut page) = new_doc.pages().get(new_idx as u16) {
-						if let Some(metrics) = self.get_page_metrics_tuple(&page) {
-							if let Some(annos) = self.annotations.get(&(orig_idx as usize)) {
-								for anno in annos {
-									match anno {
-										Annotation::Pen(stroke) => {
-											let _ = self.apply_single_pen_stroke(&new_doc, &mut page, stroke, metrics);
-										}
-										//Annotation::Eraser(stroke) => {
-										Annotation::Smear(stroke) => {
-											//let _ = self.apply_single_eraser(&new_doc, &mut page, stroke, metrics);
-											let _ = self.apply_single_smear(&new_doc, &mut page, stroke, metrics);
-										}
-									}
-								}
-							}
+			// 把每页笔迹写进新文档
+			for (new_idx, &orig_idx) in target_pages.iter().enumerate() {
+				let Ok(mut page) = new_doc.pages().get(new_idx as u16) else { continue; };
+				let Some(metrics) = self.get_page_metrics_tuple(&page) else { continue; };
+				let Some(annos) = self.annotations.get(&(orig_idx as usize)) else { continue; };
+				page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+				for anno in annos {
+					match anno {
+						Annotation::Pen(stroke) => {
+							let _ = self.apply_single_pen_stroke(&new_doc, &mut page, stroke, metrics);
+						}
+						Annotation::Smear(stroke) => {
+							let _ = self.apply_single_smear(&new_doc, &mut page, stroke, metrics);
 						}
 					}
 				}
+				let _ = page.regenerate_content();
 			}
 
 			if let Err(e) = new_doc.save_to_file(&path) {

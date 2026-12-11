@@ -348,10 +348,22 @@ impl PdfApp {
 				self.handle_edit_mode(ui, aligned_rect);
 			} else {
 				// 3. 交互响应
+				// 开启「Ctrl 才截图」后：仅在按住 Ctrl（或已经在框选中）时才响应拖动，
+				// 否则只响应点击（链接跳转等），拖动交给 ScrollArea 做普通平移
+				//let ctrl_down = ui.input(|i| i.modifiers.ctrl);
+				let space_down = ui.input(|i| i.key_down(egui::Key::Space));
+				let allow_drag = !self.config.screenshot_requires_modifier
+					|| space_down
+					|| self.drag_start_local.is_some();
+				let sense = if allow_drag {
+					egui::Sense::click_and_drag()
+				} else {
+					egui::Sense::click()
+				};
 				let response = ui.interact(
 					aligned_rect,
 					ui.id().with("pdf_surf"),
-					egui::Sense::click_and_drag()
+					sense
 				);
 
 				// --- 业务集成 ---
