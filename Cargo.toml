@@ -1,11 +1,12 @@
 [package]
 name = "VectorSnap"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
 eframe = "0.33"
-egui = "0.33"
+#egui = "0.33"
+egui = { version = "0.33", features = ["serde"] }
 pdfium-render = { version = "0.8.26", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.15"
